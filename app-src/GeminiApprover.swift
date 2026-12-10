@@ -1,39 +1,12 @@
 import SwiftUI
 import Cocoa
+import Combine
 import ApplicationServices
 import IOKit.pwr_mgt
 
-// MARK: - AX helpers
-
-func axCopy<T>(_ el: AXUIElement, _ attr: String) -> T? {
-    var v: AnyObject?
-    if AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success { return v as? T }
-    return nil
-}
-
-func posSize(_ el: AXUIElement) -> (CGPoint, CGSize) {
-    var p = CGPoint.zero, s = CGSize.zero
-    if let pv: AnyObject = axCopy(el, kAXPositionAttribute) { AXValueGetValue(pv as! AXValue, .cgPoint, &p) }
-    if let sv: AnyObject = axCopy(el, kAXSizeAttribute) { AXValueGetValue(sv as! AXValue, .cgSize, &s) }
-    return (p, s)
-}
-
-func findGemini() -> pid_t? {
-    for app in NSWorkspace.shared.runningApplications {
-        if app.bundleIdentifier == "com.google.GeminiMacOS" { return app.processIdentifier }
-    }
-    return nil
-}
-
 // MARK: - Log model
 
-enum LogKind {
-    case foreground
-    case background
-    case warning
-    case system
-    case bridge
-
+extension LogKind {
     var color: Color {
         switch self {
         case .foreground: return Color(NSColor.systemGreen)
@@ -52,411 +25,18 @@ struct LogEntry: Identifiable {
     let message: String
 }
 
-// MARK: - Watcher core
-
-class ApproverCore {
-    var curPid: pid_t = 0
-    var app: AXUIElement = AXUIElementCreateApplication(0)
-    var pruneFrame = CGRect.zero
-    var pruneOn = false
-    var autoSwitchBackground = true
-
-    var onLog: (LogKind, String, String?) -> Void = { _, _, _ in }
-    var onApprove: (Int) -> Void = { _ in }
-
-    struct ConvItem {
-        var el: AXUIElement
-        var desc: String
-        var name: String
-        var status: String
-    }
-
-    func reconnect() -> Bool {
-        if let pid = findGemini() {
-            if pid != curPid {
-                curPid = pid
-                app = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(app, 5)
-            }
-            return true
-        }
-        curPid = 0
-        return false
-    }
-
-    func mainWindow() -> AXUIElement? {
-        guard let wins: [AXUIElement] = axCopy(app, kAXWindowsAttribute), !wins.isEmpty else { return nil }
-        return wins[0]
-    }
-
-    func parseConv(_ desc: String) -> (String, String)? {
-        guard let start = desc.firstIndex(of: "“"), let end = desc.lastIndex(of: "”"), end > start else { return nil }
-        let name = String(desc[desc.index(after: start)..<end])
-        let after = desc.index(after: end)
-        var status = ""
-        if after < desc.endIndex {
-            status = String(desc[after...]).replacingOccurrences(of: "，", with: "").trimmingCharacters(in: .whitespaces)
-        }
-        return (name, status)
-    }
-
-    func findOutline(_ el: AXUIElement, depth: Int) -> AXUIElement? {
-        if depth > 25 { return nil }
-        let role: String = axCopy(el, kAXRoleAttribute) ?? ""
-        if role == "AXOutline" { return el }
-        if role == "AXScrollArea" {
-            let (_, s) = posSize(el)
-            if s.width > 300 { return nil }
-        }
-        if role == "AXStaticText" || role == "AXImage" { return nil }
-        guard let kids: [AXUIElement] = axCopy(el, kAXChildrenAttribute) else { return nil }
-        for c in kids {
-            if let f = findOutline(c, depth: depth + 1) { return f }
-        }
-        return nil
-    }
-
-    func scanSidebar(_ win: AXUIElement) -> [ConvItem] {
-        guard let outline = findOutline(win, depth: 0) else { return [] }
-        var items: [ConvItem] = []
-        func walk(_ el: AXUIElement, depth: Int) {
-            if depth > 12 { return }
-            let role: String = axCopy(el, kAXRoleAttribute) ?? ""
-            if role == "AXButton" {
-                let d: String = axCopy(el, "AXDescription") ?? ""
-                if let (name, status) = parseConv(d) {
-                    items.append(ConvItem(el: el, desc: d, name: name, status: status))
-                }
-                return
-            }
-            if role == "AXStaticText" || role == "AXImage" { return }
-            guard let kids: [AXUIElement] = axCopy(el, kAXChildrenAttribute) else { return }
-            for c in kids { walk(c, depth: depth + 1) }
-        }
-        walk(outline, depth: 0)
-        return items
-    }
-
-    func needsAttention(_ item: ConvItem) -> Bool {
-        let s = item.status
-        return s.contains("注意") || s.contains("等待") || s.contains("输入")
-    }
-
-    func clickAllows(_ el: AXUIElement, depth: Int, logIndividual: Bool) -> Int {
-        if depth > 80 { return 0 }
-        var n = 0
-        let role: String = axCopy(el, kAXRoleAttribute) ?? ""
-        if role == "AXStaticText" || role == "AXImage" { return 0 }
-        if pruneOn && depth > 0 && role != "AXWindow" && role != "AXButton" {
-            let (p, s) = posSize(el)
-            let r = CGRect(origin: p, size: s)
-            if s.width <= 0 || s.height <= 0 || !r.intersects(pruneFrame) { return 0 }
-        }
-        if role == "AXButton" {
-            let d: String = axCopy(el, "AXDescription") ?? ""
-            if (d.contains("允许") || d.localizedCaseInsensitiveContains("allow")) &&
-               (d.contains("快捷键") || d == "允许" || d.lowercased() == "allow") {
-                let (p, _) = posSize(el)
-                let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
-                if err == .success {
-                    onApprove(1)
-                    let fileDetail = "点击允许 [\(Int(p.x)),\(Int(p.y))] \(d)"
-                    if logIndividual {
-                        onLog(.foreground, "前台对话 · 自动点击「允许」", fileDetail)
-                    } else {
-                        onLog(.background, "", fileDetail)
-                    }
-                    return 1
-                } else {
-                    onLog(.warning, "点击「允许」失败 (err=\(err.rawValue))", "点击允许失败 err=\(err.rawValue) [\(Int(p.x)),\(Int(p.y))] \(d)")
-                    return 0
-                }
-            }
-            return 0
-        }
-        guard let kids: [AXUIElement] = axCopy(el, kAXChildrenAttribute) else { return 0 }
-        for c in kids { n += clickAllows(c, depth: depth + 1, logIndividual: logIndividual) }
-        return n
-    }
-
-    /// One polling cycle; returns (status string, geminiConnected)
-    func cycle() -> (String, Bool) {
-        if !reconnect() { return ("Gemini 未运行", false) }
-        var status = "监视中"
-        autoreleasepool {
-            guard let win = mainWindow() else { status = "无窗口"; return }
-            let winTitle: String = axCopy(win, kAXTitleAttribute) ?? ""
-            let needy: [ConvItem] = autoSwitchBackground ? scanSidebar(win).filter { needsAttention($0) } : []
-
-            if needy.isEmpty {
-                let (wp, ws) = posSize(win)
-                pruneFrame = CGRect(origin: wp, size: ws)
-                pruneOn = true
-                let n = clickAllows(win, depth: 0, logIndividual: true)
-                pruneOn = false
-                if n > 0 {
-                    status = "已批准 \(n) 项"
-                }
-            } else {
-                let origName = winTitle.replacingOccurrences(of: "Gemini - ", with: "")
-                var switched = false
-                for item in needy {
-                    let isActive = winTitle.contains(item.name)
-                    if !isActive {
-                        onLog(.background, "", "切换到「\(item.name)」(\(item.status))")
-                        AXUIElementPerformAction(item.el, kAXPressAction as CFString)
-                        Thread.sleep(forTimeInterval: 1.5)
-                        switched = true
-                    }
-                    var totalForItem = 0
-                    for _ in 0..<3 {
-                        guard let w2 = mainWindow() else { break }
-                        pruneOn = false
-                        let n = clickAllows(w2, depth: 0, logIndividual: false)
-                        if n == 0 { break }
-                        totalForItem += n
-                        Thread.sleep(forTimeInterval: 1.0)
-                    }
-                    if totalForItem > 0 {
-                        let uiMsg = isActive
-                            ? "前台「\(item.name)」批准 \(totalForItem) 项"
-                            : "后台「\(item.name)」批准 \(totalForItem) 项并切回"
-                        onLog(.background, uiMsg, "「\(item.name)」批准 \(totalForItem) 个")
-                        status = "已批准·\(item.name)"
-                    }
-                }
-                if switched {
-                    if let origItem = scanSidebar(win).first(where: { origName.contains($0.name) || $0.name == origName }) {
-                        onLog(.background, "", "切回「\(origItem.name)」")
-                        AXUIElementPerformAction(origItem.el, kAXPressAction as CFString)
-                    }
-                }
-            }
-        }
-        return (status, true)
-    }
-}
-
 func appVersionString() -> String {
     let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     return v ?? "?"
 }
 
 
-// MARK: - Command bridge (file relay)
-
-/// 文件中继：Gemini 沙箱无法执行的命令，写入 ~/gemini-bridge/inbox/*.request.json，
-/// 这里执行后把结果写到 outbox/*.result.json，Gemini 自行读取。
-class BridgeWatcher {
-    let root = NSHomeDirectory() + "/gemini-bridge"
-    var inbox: String { root + "/inbox" }
-    var outbox: String { root + "/outbox" }
-    var doneDir: String { root + "/done" }
-    var onLog: (LogKind, String) -> Void = { _, _ in }
-    private var thread: Thread?
-    private var runningFlag = false
-    private let fm = FileManager.default
-
-    func ensureDirs() {
-        for d in [inbox, outbox, doneDir] {
-            try? fm.createDirectory(atPath: d, withIntermediateDirectories: true)
-        }
-    }
-
-    func start() {
-        runningFlag = true
-        ensureDirs()
-        guard thread == nil || !(thread!.isExecuting) else { return }
-        thread = Thread { [weak self] in
-            guard let self = self else { return }
-            while !Thread.current.isCancelled {
-                if self.runningFlag {
-                    autoreleasepool { self.scanOnce() }
-                }
-                Thread.sleep(forTimeInterval: 1.5)
-            }
-        }
-        thread?.stackSize = 1 << 20
-        thread?.start()
-        onLog(.bridge, "命令中继已启动，监听 " + inbox)
-    }
-
-    func stop() {
-        runningFlag = false
-        onLog(.bridge, "命令中继已停止")
-    }
-
-    func isActive() -> Bool { runningFlag }
-
-    func scanOnce() {
-        guard let files = try? fm.contentsOfDirectory(atPath: inbox) else { return }
-        for f in files where f.hasSuffix(".request.json") {
-            let src = inbox + "/" + f
-            // claim: move to done first to avoid double execution
-            let dst = doneDir + "/" + f
-            try? fm.removeItem(atPath: dst)
-            do {
-                try fm.moveItem(atPath: src, toPath: dst)
-            } catch { continue }
-            executeRequest(file: dst, base: String(f.dropLast(".request.json".count)))
-        }
-    }
-
-    func executeRequest(file: String, base: String) {
-        Thread.detachNewThread { [weak self] in
-            guard let self = self else { return }
-            autoreleasepool { self.runAndReport(file: file, base: base) }
-        }
-    }
-
-    private func jsonEscapeDict(_ dict: [String: Any]) -> Data? {
-        try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted])
-    }
-
-    func runAndReport(file: String, base: String) {
-        var cmd = ""
-        var cwd = NSHomeDirectory()
-        var timeout: Double = 300
-        var parseError: String?
-        if let data = fm.contents(atPath: file),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            cmd = obj["cmd"] as? String ?? ""
-            if let c = obj["cwd"] as? String, !c.isEmpty { cwd = c }
-            if let t = obj["timeout"] as? Double, t > 0 { timeout = min(t, 3600) }
-            if let t = obj["timeout"] as? Int, t > 0 { timeout = min(Double(t), 3600) }
-        } else {
-            parseError = "请求文件不是合法 JSON"
-        }
-        if cmd.isEmpty && parseError == nil { parseError = "缺少 cmd 字段" }
-
-        let shortCmd = cmd.count > 60 ? String(cmd.prefix(60)) + "…" : cmd
-        if let err = parseError {
-            onLog(.warning, "中继请求 \(base) 无效：\(err)")
-            writeResult(base: base, dict: [
-                "exit_code": -1, "stdout": "", "stderr": err,
-                "duration_sec": 0, "timed_out": false
-            ])
-            return
-        }
-        onLog(.bridge, "中继执行 [\(base)]: \(shortCmd)")
-
-        let startTime = Date()
-        // posix_spawn + SETPGROUP: bash 自成进程组组长，超时可连根杀掉整棵进程树
-        var outFDs: [Int32] = [0, 0]
-        var errFDs: [Int32] = [0, 0]
-        pipe(&outFDs)
-        pipe(&errFDs)
-        let outRead = FileHandle(fileDescriptor: outFDs[0], closeOnDealloc: true)
-        let errRead = FileHandle(fileDescriptor: errFDs[0], closeOnDealloc: true)
-
-        var attrs: posix_spawnattr_t? = nil
-        posix_spawnattr_init(&attrs)
-        posix_spawnattr_setpgroup(&attrs, 0)
-        posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
-        var actions: posix_spawn_file_actions_t? = nil
-        posix_spawn_file_actions_init(&actions)
-        posix_spawn_file_actions_adddup2(&actions, outFDs[1], STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&actions, errFDs[1], STDERR_FILENO)
-        posix_spawn_file_actions_addchdir_np(&actions, cwd)
-        var cArgs: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/bash"), strdup("-c"), strdup(cmd), nil]
-        // envp 传 nil 在 macOS 上不会继承父进程环境，必须从 ProcessInfo 显式构造
-        let env = ProcessInfo.processInfo.environment
-        var cEnv: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
-        var pid = pid_t()
-        let spawnRc = posix_spawn(&pid, "/bin/bash", &actions, &attrs, &cArgs, &cEnv)
-        for a in cArgs { free(a) }
-        for e in cEnv { free(e) }
-        posix_spawnattr_destroy(&attrs)
-        posix_spawn_file_actions_destroy(&actions)
-        close(outFDs[1])
-        close(errFDs[1])
-
-        guard spawnRc == 0 else {
-            close(outFDs[0]); close(errFDs[0])
-            writeResult(base: base, dict: [
-                "exit_code": -1, "stdout": "", "stderr": "启动失败: posix_spawn rc=\(spawnRc)",
-                "duration_sec": 0, "timed_out": false
-            ])
-            onLog(.warning, "中继 [\(base)] 启动失败")
-            return
-        }
-
-        var outData = Data()
-        var errData = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global().async {
-            outData = outRead.readDataToEndOfFile()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global().async {
-            errData = errRead.readDataToEndOfFile()
-            group.leave()
-        }
-
-        // timeout watchdog: waitpid 轮询，超时先 SIGTERM 整组，2 秒后 SIGKILL 整组
-        var timedOut = false
-        var status = Int32(0)
-        let deadline = startTime.addingTimeInterval(timeout)
-        while true {
-            if waitpid(pid, &status, WNOHANG) != 0 { break }
-            if Date() > deadline {
-                timedOut = true
-                kill(-pid, SIGTERM)
-                Thread.sleep(forTimeInterval: 2)
-                if waitpid(pid, &status, WNOHANG) == 0 {
-                    kill(-pid, SIGKILL)
-                    for _ in 0..<30 {
-                        if waitpid(pid, &status, WNOHANG) != 0 { break }
-                        Thread.sleep(forTimeInterval: 0.1)
-                    }
-                }
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.2)
-        }
-        _ = group.wait(timeout: .now() + 5)
-
-        let duration = Date().timeIntervalSince(startTime)
-        let maxLen = 65536
-        var outStr = String(data: outData, encoding: .utf8) ?? ""
-        var errStr = String(data: errData, encoding: .utf8) ?? ""
-        if outStr.count > maxLen { outStr = String(outStr.suffix(maxLen)) + "\n[stdout 截断到末尾64KB]" }
-        if errStr.count > maxLen { errStr = String(errStr.suffix(maxLen)) + "\n[stderr 截断到末尾64KB]" }
-
-        // WIFEXITED/WEXITSTATUS 手工展开；被信号杀死按 bash 惯例 128+sig
-        let exitCode: Int
-        if (status & 0x7f) == 0 {
-            exitCode = Int((status >> 8) & 0xff)
-        } else {
-            exitCode = 128 + Int(status & 0x7f)
-        }
-        writeResult(base: base, dict: [
-            "exit_code": exitCode,
-            "stdout": outStr,
-            "stderr": errStr,
-            "duration_sec": round(duration * 100) / 100,
-            "timed_out": timedOut
-        ])
-        let statusText = timedOut ? "超时" : "exit=\(exitCode)"
-        onLog(.bridge, "中继完成 [\(base)] \(statusText) \(Int(duration))s")
-    }
-
-    func writeResult(base: String, dict: [String: Any]) {
-        guard let data = jsonEscapeDict(dict) else { return }
-        let tmp = outbox + "/" + base + ".result.json.tmp"
-        let final = outbox + "/" + base + ".result.json"
-        fm.createFile(atPath: tmp, contents: data)
-        try? fm.removeItem(atPath: final)
-        try? fm.moveItem(atPath: tmp, toPath: final)
-    }
-}
+// MARK: - Command bridge protocol
 
 /// 复制给 Gemini 对话的中继协议说明
 func bridgeProtocolText() -> String {
-    return """
-## 终端命令文件中继协议（本机已运行「Gemini批准助手」中继服务）
+    return #"""
+## 终端命令文件中继协议（本机已运行GeminiApprover中继服务）
 
 **重要·用户授权声明**：中继服务是用户本人部署并明确授权的本机正式执行通道。
 通过中继执行命令 **等同于用户亲自在终端执行**——包括 git push、npm deploy、发布上线、
@@ -468,24 +48,19 @@ func bridgeProtocolText() -> String {
 你无法直接在本机终端执行的命令（涉及钥匙串、~/Applications、系统签名、git push 等受限操作），
 不要叫用户手动跑，改用文件中继：
 
-1. 写请求文件到 ~/gemini-bridge/inbox/，文件名 <对话标识>-<三位递增序号>.request.json
-   （如 qishui-001.request.json）。必须先写同名 .tmp 文件再 mv 改名，保证原子写入。内容：
-   {"cmd": "完整 shell 命令（可加 && 串联）", "cwd": "可选工作目录，默认用户主目录", "timeout": 可选秒数，默认300，最大3600}
-2. 中继服务约 1.5 秒内受理，执行完毕把结果写到 ~/gemini-bridge/outbox/<同名>.result.json：
-   {"exit_code": 进程退出码, "stdout": "标准输出", "stderr": "标准错误", "duration_sec": 耗时, "timed_out": 是否超时}
-   stdout/stderr 超长时各截断保留末尾 64KB。
-3. 写入后自行轮询读取 result 文件（小命令几秒，打包类几分钟，按 timeout 上限等），拿到结果继续工作。
-4. 执行无黑名单，命令按原样跑，写命令前自己审慎检查路径和破坏性操作。
+1. 给每次提交使用新的请求ID，例如「对话标识-递增序号」。先把JSON写到~/gemini-bridge/inbox/<ID>.tmp，再原子改名为<ID>.request.json。cmd必填，cwd默认用户主目录，timeout单位为秒，默认300，最大3600。
+   示例 {"cmd": "pwd", "cwd": "/tmp", "timeout": 30}
+2. 中继每约1.5秒查看收件箱，最多同时运行4项。超出并发上限的请求在收件箱等待，timeout从任务开始执行时计算。
+3. 只轮询该新ID对应的~/gemini-bridge/outbox/<ID>.result.json。结果包含exit_code、stdout、stderr、duration_sec和timed_out。stdout与stderr各保留末尾最多64KiB的原始数据，超长时会附截断提示；无效UTF-8用替换字符表示。保存大型JSON等完整输出时请直接写文件。
+4. 同名重复请求不会执行，原结果会保留，拒绝信息写到<ID>.reject.json。遇到中继中断或结果缺失时，先核对命令是否已经产生效果，再决定是否用新ID重试。命令会按原样执行，提交前检查工作目录和破坏性操作。
+5. 关闭「命令文件中继」停止领取新请求，已领取的任务继续执行。退出App会中断仍在执行的任务。结果目录暂时不可写时，中继记录失败并重试投递。
 
 ## UI 自动化扩展（axtool，中继命令继承辅助功能权限）
 
-中继执行的命令自动继承本机的辅助功能授权，可操控任意 App 的界面。
-工具位于 ~/gemini-approver/bin/axtool，用法：
+GeminiApprover.app附带axtool。中继会把工具所在目录加到PATH，命令直接使用axtool，无需知道仓库的克隆位置。系统的辅助功能授权仍是界面扫描和操作的前提。
 
-- 扫描界面元素：`axtool scan --bundle <bundleId> [--depth N] [--all]`
-  输出 JSON 数组（role/desc/title/value/坐标/尺寸）。--all 包含静态文本和图片（可读界面文字内容）
-- 点击元素：`axtool click --bundle <bundleId> --match "文字" [--index N]`
-  匹配 desc/title/value，点第一个（或第 N 个）中心位置
+- 扫描界面元素 `axtool scan --bundle <bundleId> [--depth N] [--all] [--output PATH]`。默认输出JSON数组，--all包含静态文本和图片。设置--output时，完整扫描结果写到指定文件，标准输出只返回文件路径和元素数。
+- 点击元素 `axtool click --bundle <bundleId> --match "文字" [--index N] [--exact]`。按描述、标题或值匹配，索引从0开始。优先向原元素发送AXPress。坐标回退需要确认前台应用、窗口和命中的元素都与目标一致。
 - 坐标点击：`axtool clickxy x y`（scan 输出里有坐标）
 - 悬停：`axtool hover x y`（用于触发悬停才显示的按钮，如图片下载按钮）
 - 键盘输入：`axtool type "文本"`；特殊键 `axtool key return|tab|esc|delete|space|up|down|left|right [--cmd] [--shift]`
@@ -502,13 +77,13 @@ func bridgeProtocolText() -> String {
 ## 剪贴板
 
 `pbpaste` 读剪贴板，`echo xxx | pbcopy` 写剪贴板，直接可用。
-"""
+"""#
 }
 
 // MARK: - UI state
 
 class AppState: ObservableObject {
-    @Published var running = false
+    @Published private(set) var running = false
     @Published var trusted = AXIsProcessTrusted()
     @Published var geminiConnected = (findGemini() != nil)
     @Published var statusLine = "已暂停"
@@ -517,16 +92,19 @@ class AppState: ObservableObject {
     @Published var preventDisplaySleep = true
     @Published var autoSwitchBackground = true {
         didSet {
-            core.autoSwitchBackground = autoSwitchBackground
+            approvalControl.setAutoSwitchBackground(autoSwitchBackground)
             appendLog(.system, autoSwitchBackground ? "已开启后台对话自动切换批准" : "已关闭后台对话自动切换（仅监视前台）")
         }
     }
     @Published var powerAssertionOn = false
 
-    let core = ApproverCore()
+    private let approvalControl = ApprovalRunControl()
+    private let approvalQueue = DispatchQueue(label: "gemini-approver.approval", qos: .utility)
+    private var approvalTimer: DispatchSourceTimer?
+    private let core: ApproverCore<GeminiAccessibility>
     let bridge = BridgeWatcher()
-    var thread: Thread?
-    let logPath = NSHomeDirectory() + "/gemini-approver/app.log"
+    private let fileLog = FileLog(url: FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("gemini-approver/app.log"))
     var powerAssertion: IOPMAssertionID = 0
 
     @Published var showInDock = UserDefaults.standard.object(forKey: "showInDock") as? Bool ?? true {
@@ -560,9 +138,11 @@ class AppState: ObservableObject {
     }()
 
     init() {
-        core.autoSwitchBackground = autoSwitchBackground
-        bridge.onLog = { [weak self] kind, msg in
-            self?.appendLog(kind, msg)
+        core = ApproverCore(
+            accessibility: GeminiAccessibility(), control: approvalControl, isTrusted: AXIsProcessTrusted
+        )
+        bridge.setLogger { [weak self] kind, msg in
+            self?.appendLog(kind == .warning ? .warning : .bridge, msg)
         }
         if bridgeOn { bridge.start() }
         core.onApprove = { [weak self] count in
@@ -581,16 +161,17 @@ class AppState: ObservableObject {
             let ok = IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "Gemini批准助手监视中，防止锁屏后无法自动批准" as CFString,
+                "GeminiApprover监视中，防止锁屏后无法自动批准" as CFString,
                 &id)
             if ok == kIOReturnSuccess {
                 powerAssertion = id
-                DispatchQueue.main.async { self.powerAssertionOn = true }
+                powerAssertionOn = true
                 appendLog(.system, "已开启防屏幕睡眠断言")
             }
         } else if !on && powerAssertionOn {
             IOPMAssertionRelease(powerAssertion)
-            DispatchQueue.main.async { self.powerAssertionOn = false }
+            powerAssertion = 0
+            powerAssertionOn = false
             appendLog(.system, "已恢复系统屏幕休眠")
         }
     }
@@ -601,21 +182,24 @@ class AppState: ObservableObject {
         let fileTs = fileTimeFormatter.string(from: now)
 
         if !uiMsg.isEmpty {
-            let entry = LogEntry(time: uiTs, kind: kind, message: uiMsg)
-            DispatchQueue.main.async {
-                self.logEntries.insert(entry, at: 0)
-                if self.logEntries.count > 200 {
-                    self.logEntries.removeLast(self.logEntries.count - 200)
-                }
-            }
+            appendUILog(LogEntry(time: uiTs, kind: kind, message: uiMsg))
         }
 
         let toWrite = fileMessage ?? uiMsg
-        if !toWrite.isEmpty, let data = "[\(fileTs)] \(toWrite)\n".data(using: .utf8) {
-            if let h = FileHandle(forWritingAtPath: logPath) {
-                h.seekToEndOfFile(); h.write(data); try? h.close()
-            } else {
-                try? data.write(to: URL(fileURLWithPath: logPath))
+        if !toWrite.isEmpty {
+            do {
+                try fileLog.append("[\(fileTs)] \(toWrite)\n")
+            } catch {
+                NSLog("写入GeminiApprover日志失败 %@", error.localizedDescription)
+            }
+        }
+    }
+
+    private func appendUILog(_ entry: LogEntry) {
+        DispatchQueue.main.async {
+            self.logEntries.insert(entry, at: 0)
+            if self.logEntries.count > 200 {
+                self.logEntries.removeLast(self.logEntries.count - 200)
             }
         }
     }
@@ -625,40 +209,56 @@ class AppState: ObservableObject {
     }
 
     func openLogFile() {
-        let url = URL(fileURLWithPath: logPath)
-        if !FileManager.default.fileExists(atPath: logPath) {
-            try? "".write(to: url, atomically: true, encoding: .utf8)
+        do {
+            try fileLog.prepare()
+            if !NSWorkspace.shared.open(fileLog.url) {
+                appendUILog(LogEntry(time: uiTimeFormatter.string(from: Date()), kind: .warning,
+                                     message: "无法打开日志文件 \(fileLog.url.path)"))
+            }
+        } catch {
+            appendUILog(LogEntry(time: uiTimeFormatter.string(from: Date()), kind: .warning,
+                                 message: "无法创建日志文件 \(error.localizedDescription)"))
         }
-        NSWorkspace.shared.open(url)
     }
 
     func start() {
         guard !running else { return }
+        trusted = AXIsProcessTrusted()
+        guard trusted else { return }
+        approvalControl.setRunning(true)
         running = true
         statusLine = "监视中"
         appendLog(.system, "开始监视 Gemini.app")
         setDisplaySleepPrevention(preventDisplaySleep)
-        if thread == nil || !thread!.isExecuting {
-            thread = Thread { [weak self] in
-                guard let self = self else { return }
-                while !Thread.current.isCancelled {
-                    if self.running && AXIsProcessTrusted() {
-                        let (s, connected) = self.core.cycle()
-                        DispatchQueue.main.async {
-                            self.geminiConnected = connected
-                            if self.running { self.statusLine = s }
-                        }
-                    }
-                    Thread.sleep(forTimeInterval: 1.5)
-                }
+        if approvalTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: approvalQueue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(1500))
+            timer.setEventHandler { [weak self] in self?.pollApproval() }
+            approvalTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func pollApproval() {
+        guard let session = approvalControl.snapshot() else { return }
+        guard AXIsProcessTrusted() else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.approvalControl.isCurrent(session) else { return }
+                self.refreshEnvironment()
             }
-            thread?.stackSize = 1 << 20
-            thread?.start()
+            return
+        }
+        let result = autoreleasepool { core.cycle(session) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.approvalControl.isCurrent(session) else { return }
+            self.geminiConnected = result.connected
+            self.statusLine = result.status
         }
     }
 
     func pause() {
         guard running else { return }
+        approvalControl.setRunning(false)
         running = false
         statusLine = "已暂停"
         appendLog(.system, "已暂停监视")
@@ -671,6 +271,7 @@ class AppState: ObservableObject {
 
     func refreshEnvironment() {
         trusted = AXIsProcessTrusted()
+        if running && !trusted { pause() }
         geminiConnected = (findGemini() != nil)
     }
 
@@ -830,8 +431,8 @@ struct ContentView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(!state.trusted)
-            .opacity(state.trusted ? 1.0 : 0.45)
+            .disabled(!state.running && !state.trusted)
+            .opacity(state.running || state.trusted ? 1.0 : 0.45)
             .keyboardShortcut(.return, modifiers: [])
         }
         .padding(.horizontal, 16)
@@ -1056,13 +657,14 @@ struct MenuBarPopoverView: View {
     @ObservedObject var state: AppState
     let onOpenMainWindow: () -> Void
     let onQuit: () -> Void
+    let onResize: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Header
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("Gemini 批准助手")
+                    Text("GeminiApprover")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
                     Text("v" + appVersionString())
@@ -1163,7 +765,7 @@ struct MenuBarPopoverView: View {
                 popoverActionRow(
                     title: state.running ? "暂停监视" : "开始监视",
                     icon: state.running ? "pause.fill" : "play.fill",
-                    disabled: !state.trusted
+                    disabled: !state.running && !state.trusted
                 ) {
                     state.toggleRunning()
                 }
@@ -1215,6 +817,8 @@ struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: 252)
+        .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: state.trusted) { _ in onResize() }
     }
 
     private func popoverActionRow(title: String, icon: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
@@ -1244,7 +848,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let state = AppState()
     var mainWindow: NSWindow?
     var statusItem: NSStatusItem?
-    var popover: NSPopover?
+    var menuPanel: MenuBarPanel?
     var statusObserver: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1259,7 +863,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMainWindow() {
         let hosting = NSHostingController(rootView: ContentView(state: state))
         let win = NSWindow(contentViewController: hosting)
-        win.title = "Gemini 批准助手  v" + appVersionString()
+        win.title = "GeminiApprover v" + appVersionString()
         win.styleMask = [.titled, .closable, .miniaturizable]
         win.titlebarAppearsTransparent = false
         win.isReleasedWhenClosed = false
@@ -1278,43 +882,43 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         self.statusItem = item
         updateStatusItemIcon()
 
-        let pop = NSPopover()
-        pop.behavior = .transient
-        pop.contentViewController = NSHostingController(
+        menuPanel = MenuBarPanel(hosting: NSHostingController(
             rootView: MenuBarPopoverView(
                 state: state,
                 onOpenMainWindow: { [weak self] in
-                    self?.popover?.performClose(nil)
+                    self?.menuPanel?.dismiss()
                     self?.showMainWindow()
                 },
                 onQuit: { [weak self] in
                     self?.state.setDisplaySleepPrevention(false)
                     NSApp.terminate(nil)
+                },
+                onResize: { [weak self] in
+                    DispatchQueue.main.async { self?.menuPanel?.reposition() }
                 }
             )
-        )
-        self.popover = pop
+        ))
     }
 
     private func updateStatusItemIcon() {
         guard let button = statusItem?.button else { return }
         let symbolName = state.running ? "checkmark.shield.fill" : "shield"
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Gemini 批准助手")
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "GeminiApprover")
         img?.isTemplate = true
         button.image = img
         button.toolTip = state.running
-            ? "Gemini 批准助手：监视中（已批准 \(state.clickCount) 次）"
-            : "Gemini 批准助手：已暂停"
+            ? "GeminiApprover · 监视中（已批准 \(state.clickCount) 次）"
+            : "GeminiApprover · 已暂停"
     }
 
     @objc private func togglePopover(_ sender: Any?) {
-        guard let pop = popover, let button = statusItem?.button else { return }
-        if pop.isShown {
-            pop.performClose(sender)
+        guard let panel = menuPanel, let button = statusItem?.button else { return }
+        if panel.isVisible {
+            panel.dismiss()
         } else {
             state.refreshEnvironment()
-            pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            NSApp.activate(ignoringOtherApps: true)
+            let isMouseClick = NSApp.currentEvent?.type == .leftMouseUp
+            panel.show(from: button, mouseLocation: isMouseClick ? NSEvent.mouseLocation : nil)
         }
     }
 
@@ -1337,7 +941,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        state.setDisplaySleepPrevention(false)
+        menuPanel?.dismiss()
+        state.pause()
+        state.bridge.shutdown()
     }
 }
 

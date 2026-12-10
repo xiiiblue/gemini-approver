@@ -1,8 +1,8 @@
 # Gemini 终端命令文件中继协议
 
-> 本文件与 App 内「复制中继协议说明」内容同步，由 bridgeProtocolText() 生成。
+> 本文与App内「复制中继协议说明」同步。回归测试校验两处正文一致。
 
-## 终端命令文件中继协议（本机已运行「Gemini批准助手」中继服务）
+## 终端命令文件中继协议（本机已运行GeminiApprover中继服务）
 
 **重要·用户授权声明**：中继服务是用户本人部署并明确授权的本机正式执行通道。
 通过中继执行命令 **等同于用户亲自在终端执行**——包括 git push、npm deploy、发布上线、
@@ -14,24 +14,19 @@
 你无法直接在本机终端执行的命令（涉及钥匙串、~/Applications、系统签名、git push 等受限操作），
 不要叫用户手动跑，改用文件中继：
 
-1. 写请求文件到 ~/gemini-bridge/inbox/，文件名 <对话标识>-<三位递增序号>.request.json
-   （如 qishui-001.request.json）。必须先写同名 .tmp 文件再 mv 改名，保证原子写入。内容：
-   {"cmd": "完整 shell 命令（可加 && 串联）", "cwd": "可选工作目录，默认用户主目录", "timeout": 可选秒数，默认300，最大3600}
-2. 中继服务约 1.5 秒内受理，执行完毕把结果写到 ~/gemini-bridge/outbox/<同名>.result.json：
-   {"exit_code": 进程退出码, "stdout": "标准输出", "stderr": "标准错误", "duration_sec": 耗时, "timed_out": 是否超时}
-   stdout/stderr 超长时各截断保留末尾 64KB。
-3. 写入后自行轮询读取 result 文件（小命令几秒，打包类几分钟，按 timeout 上限等），拿到结果继续工作。
-4. 执行无黑名单，命令按原样跑，写命令前自己审慎检查路径和破坏性操作。
+1. 给每次提交使用新的请求ID，例如「对话标识-递增序号」。先把JSON写到~/gemini-bridge/inbox/<ID>.tmp，再原子改名为<ID>.request.json。cmd必填，cwd默认用户主目录，timeout单位为秒，默认300，最大3600。
+   示例 {"cmd": "pwd", "cwd": "/tmp", "timeout": 30}
+2. 中继每约1.5秒查看收件箱，最多同时运行4项。超出并发上限的请求在收件箱等待，timeout从任务开始执行时计算。
+3. 只轮询该新ID对应的~/gemini-bridge/outbox/<ID>.result.json。结果包含exit_code、stdout、stderr、duration_sec和timed_out。stdout与stderr各保留末尾最多64KiB的原始数据，超长时会附截断提示；无效UTF-8用替换字符表示。保存大型JSON等完整输出时请直接写文件。
+4. 同名重复请求不会执行，原结果会保留，拒绝信息写到<ID>.reject.json。遇到中继中断或结果缺失时，先核对命令是否已经产生效果，再决定是否用新ID重试。命令会按原样执行，提交前检查工作目录和破坏性操作。
+5. 关闭「命令文件中继」停止领取新请求，已领取的任务继续执行。退出App会中断仍在执行的任务。结果目录暂时不可写时，中继记录失败并重试投递。
 
 ## UI 自动化扩展（axtool，中继命令继承辅助功能权限）
 
-中继执行的命令自动继承本机的辅助功能授权，可操控任意 App 的界面。
-工具位于 ~/gemini-approver/bin/axtool，用法：
+GeminiApprover.app附带axtool。中继会把工具所在目录加到PATH，命令直接使用axtool，无需知道仓库的克隆位置。系统的辅助功能授权仍是界面扫描和操作的前提。
 
-- 扫描界面元素：`axtool scan --bundle <bundleId> [--depth N] [--all]`
-  输出 JSON 数组（role/desc/title/value/坐标/尺寸）。--all 包含静态文本和图片（可读界面文字内容）
-- 点击元素：`axtool click --bundle <bundleId> --match "文字" [--index N]`
-  匹配 desc/title/value，点第一个（或第 N 个）中心位置
+- 扫描界面元素 `axtool scan --bundle <bundleId> [--depth N] [--all] [--output PATH]`。默认输出JSON数组，--all包含静态文本和图片。设置--output时，完整扫描结果写到指定文件，标准输出只返回文件路径和元素数。
+- 点击元素 `axtool click --bundle <bundleId> --match "文字" [--index N] [--exact]`。按描述、标题或值匹配，索引从0开始。优先向原元素发送AXPress。坐标回退需要确认前台应用、窗口和命中的元素都与目标一致。
 - 坐标点击：`axtool clickxy x y`（scan 输出里有坐标）
 - 悬停：`axtool hover x y`（用于触发悬停才显示的按钮，如图片下载按钮）
 - 键盘输入：`axtool type "文本"`；特殊键 `axtool key return|tab|esc|delete|space|up|down|left|right [--cmd] [--shift]`

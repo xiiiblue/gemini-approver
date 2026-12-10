@@ -5,3 +5,6 @@ app.log
 bin/
 gemini-code-*.swift
 gemini_v3
+.gemini_v3-state/
+.gemini_v3-build.*/
+.gemini-approver-build.*/
