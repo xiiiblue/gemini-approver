@@ -1,10 +1,10 @@
 # GeminiApprover交接文档
 
-本文保留v1.4.0和v1.5.0的上游实机记录。当前fork的改动、测试和升级说明见[修复记录](docs/repair-notes.md)。
+本文保留2026年12月9日的v1.4.0实机记录。当前版本的默认设置、安装和测试请查阅[中文首页](README.zh-CN.md)，协议见[BRIDGE.md](BRIDGE.md)。
 
 ## 这是什么
 
-GeminiApprover是一个SwiftUI应用，提供自动审批和文件中继。
+macOS 小工具（单文件 SwiftUI 应用），做两件事：
 
 1. **自动批准**：监视 Gemini.app（bundle id `com.google.GeminiMacOS`），出现「允许」审批按钮自动点击；
    后台对话被侧栏标记「需要注意」时自动切过去批准再切回。用户经主窗口/菜单栏浮窗「开始/暂停」自控。
@@ -14,34 +14,45 @@ GeminiApprover是一个SwiftUI应用，提供自动审批和文件中继。
 
 ## 关键位置
 
-- 上游公开GitHub仓库为`dingjinhao-gif/gemini-approver`。
-- App界面位于`app-src/GeminiApprover.swift`，审批核心在`app-src/ApproverCore.swift`，文件中继在`app-src/BridgeWatcher.swift`。
-- `./build-dmg.sh`编译、签名并安装`~/Applications/GeminiApprover.app`，生成`GeminiApprover-<版本号>.dmg`，卷名为`GeminiApprover`。脚本定义版本号，App界面从Bundle读取。
-- 运行日志位于`~/gemini-approver/app.log`。
-- 中继运行目录为`~/gemini-bridge/`，当前协议见[BRIDGE.md](BRIDGE.md)。
+- GitHub 仓库（公开）：`dingjinhao-gif/gemini-approver`，最新 Release v1.4.0
+- 本机仓库：`~/gemini-approver/`；源码单文件 `app-src/GeminiApprover.swift`（全部逻辑都在这一个文件）
+- 当前构建安装到`~/Applications/GeminiApprover.app`。旧版v1.4.0的安装名为`Gemini批准助手.app`。运行日志位于`~/gemini-approver/app.log`。
+- 打包：`./build-dmg.sh`（编译→签名→dmg 一条龙，版本号在脚本里改；App 界面版本号从 bundle 动态读）
+- 中继运行目录：`~/gemini-bridge/`（inbox/outbox/done，非仓库）；协议文档 `BRIDGE.md`
+- 中继协议已嵌入 `~/code/custo/AGENTS.md` 和 `~/qishui_work/HANDOFF_LATEST.md`，新会话 Gemini 自己会读到
 - 命令行版（调试用）：`gemini_v3.swift` + `start.sh`/`stop.sh`
 
 ## 版本历史要点
 
 - v1.2 SwiftUI 重写 + 菜单栏浮窗；v1.2.1 图标
 - v1.3.0 命令文件中继；v1.3.1 修中继开关重开不生效；v1.3.2 posix_spawn 进程组击杀+fd 泄漏修复
-- v1.4.0 浮窗功能与主窗口对齐 + 「在 Dock 显示图标」开关（UserDefaults `showInDock`，关=`.accessory` 只留菜单栏图标）。当时的安装路径为`~/Applications/Gemini批准助手.app`。
+- v1.4.0 浮窗功能与主窗口对齐 + 「在 Dock 显示图标」开关（UserDefaults `showInDock`，关=`.accessory` 只留菜单栏图标）
 
 ## 核心原理（改动前必读）
 
 1. 全程只用 macOS Accessibility API，不联网。
-2. 使用`AXButton`的描述识别「允许」或`Allow`，也接受带对应语言快捷键提示的描述。上游实测值为「允许，键盘快捷键为 Command Return」。
-3. 后台对话内容要切换后才出现在窗口中。读取侧栏`AXOutline`内的`“对话名”，状态`，确认目标被选中后才点击。选中状态有歧义或用户切走时停止这一轮。
+2. 审批按钮识别：role=AXButton 且 **description** 含「允许」（完整形态「允许，键盘快捷键为 Command Return」）；
+   name/title/value 全空，只有 description 可靠。
+3. 后台对话内容**不在渲染树**（单窗口只渲染活动对话）。正确做法：读侧栏 AXOutline 对话按钮
+   description `“对话名”，状态`，状态含「注意/等待/输入」→ AXPress 切过去 → 点允许 → 切回原对话。
 4. Electron AX 树按 IPC 逐节点收费，Gemini 忙时全量扫描 4-8s；优化：跳过 StaticText/Image 子树、视口剪枝。
    隐藏（零尺寸）按钮也能 AXPress。
-5. 发布产物同时包含arm64和x86_64，部署目标固定为macOS 12.0。
+5. 编译器约束：本机 Swift 5.8，勿用 5.9+/macOS 14+ 独有 API。
 
-## 当前文件中继
+## 命令文件中继实现要点（v1.3.2 现状）
 
-- 串行队列负责领取请求和投递结果，最多四个工作任务并发执行。一个中继目录同一时间只由一个App实例处理。
-- 每项任务使用独立的POSIX进程组。收尾时按组发送信号，输出分开按字节保留末尾64KiB。
-- 归档后的请求不会自动重跑。中继使用在途记录识别异常退出的任务，使用待投递目录保留暂时写不进`outbox/`的结果。
-- 关闭中继只停止领取新任务。退出App会取消在途命令。更多使用说明见[中继协议](BRIDGE.md)。
+- `BridgeWatcher` 独立线程 1.5s 轮询 inbox，先 move 到 done/ 再执行（claim 防重跑）；每条命令独立线程并行。
+- **spawn 用 `posix_spawn` + `POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT`**，不用 Foundation.Process：
+  - SETPGROUP：bash 自成进程组，超时 `kill(-pid, SIGTERM)` 2 秒后 `SIGKILL` 整组连根杀（修 v1.3.0 只杀 bash 留孤儿）；
+  - CLOEXEC_DEFAULT：防并发 spawn 时子进程继承别的任务未关闭的管道写端（否则快命令 EOF 被慢命令拖住）；
+  - **必须用 file actions 显式 dup2 stdout/stderr**，否则该 flag 连标准 fd 都关；
+  - `posix_spawnattr_t` 在 Swift 是不透明指针：`var attrs: posix_spawnattr_t? = nil` 再 init；
+  - `envp` 传 nil **不继承**父进程环境（裸 PATH 空 HOME），必须用 `ProcessInfo.processInfo.environment` 显式构造。
+- 退出码手工展开 wait status：正常退出 `(status>>8)&0xff`；信号杀死报 128+sig（SIGTERM=143）。
+- waitpid WNOHANG 轮询 + 双管道异步读防死锁；stdout/stderr 各截断末尾 64KB；结果 .tmp+mv 原子写。
+- start() 的 guard 顺序坑（v1.3.1 修）：`runningFlag=true` 必须先于「线程存活则 return」的 guard，
+  因为线程永生（没人 cancel），guard 挡住时 flag 也必须已复位。
+- 边界：sudo 不行（无密码通道）；TCC 保护目录（桌面/文稿/下载）首次访问需给批准助手授权。
 
 ## 权限/签名坑
 
@@ -72,7 +83,7 @@ GeminiApprover是一个SwiftUI应用，提供自动审批和文件中继。
 
 FlClash 代理下大二进制 push 报 HTTP 400/分帧错误。解法：
 `git -c http.postBuffer=2147483648 -c http.version=HTTP/1.1 push`。
-早期版本的中文DMG文件名曾被`gh`改成`Gemini.-x.x.x.dmg`。当前构建生成ASCII文件名`GeminiApprover-<版本号>.dmg`，可以直接上传。
+当前构建生成`GeminiApprover-x.x.x.dmg`，可直接上传。
 
 ## 锁屏边界
 
@@ -93,14 +104,11 @@ FlClash 代理下大二进制 push 报 HTTP 400/分帧错误。解法：
 cd ~/gemini-approver
 ./build-dmg.sh && open ~/Applications/GeminiApprover.app   # 改代码后打包安装启动
 git -c http.postBuffer=2147483648 -c http.version=HTTP/1.1 push origin main
-# 发布时使用构建产物 GeminiApprover-<版本号>.dmg
-# 回归测试使用临时目录和替身进程
-bash tests/run.sh
+# 发布时使用 GeminiApprover-<版本号>.dmg
+# 中继测试：写 ~/gemini-bridge/inbox/x.request.json（先 .tmp 再 mv），1.5s 内出 outbox 结果
 ```
 
-## 2026-12-10上游v1.5.0的axtool记录
-
-本节保留上游当时的实现。当前`axtool`随DMG分发，点击、扫描和中继调用方式见[中继协议](BRIDGE.md)。
+## 2026-12-10 v1.5.0 UI 自动化体系(axtool)
 
 - **起因**:Gemini 生成的图片在云端聊天窗,需点界面下载按钮——shell 够不着 UI,中继覆盖不了。
 - **关键突破(已实证)**:中继执行的命令作为批准助手的子进程,**继承其辅助功能授权**
