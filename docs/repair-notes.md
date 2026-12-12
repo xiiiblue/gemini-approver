@@ -1,4 +1,6 @@
-# GeminiApprover评审修复记录
+# GeminiApprover 1.5.1评审修复记录
+
+本文记录Fork早期的1.5.1修复。下一轮[图文评审](review-2026-12-12/README.md)和[验证记录](review-2026-12-12/verification.md)说明后续变更。当前操作请查阅[中文首页](../README.zh-CN.md)。
 
 修复以fork的`e0d786f`为基线，包含应用改名后的工作区变更。构建产物为`GeminiApprover.app`，镜像和卷名分别为`GeminiApprover-1.5.1.dmg`和`GeminiApprover`。
 

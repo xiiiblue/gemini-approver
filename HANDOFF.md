@@ -1,6 +1,8 @@
 # GeminiApprover交接文档
 
-本文保留2026年12月9日的v1.4.0实机记录。当前版本的默认设置、安装和测试请查阅[中文首页](README.zh-CN.md)，协议见[BRIDGE.md](BRIDGE.md)。
+本文保留上游v1.4.0和v1.5.0的历史记录。下文的本机权限、安装命令和中继行为仅适用于当时的环境。当前版本请看[中文首页](README.zh-CN.md)、[中继协议](BRIDGE.md)和[贡献指南](CONTRIBUTING.md)。
+
+后续记录包括[1.5.1修复](docs/repair-notes.md)、[七步图文评审](docs/review-2026-12-12/README.md)、[候选版验证](docs/review-2026-12-12/verification.md)与[开源项目评审](docs/open-source-readiness.md)。
 
 ## 这是什么
 
@@ -10,7 +12,7 @@ macOS 小工具（单文件 SwiftUI 应用），做两件事：
    后台对话被侧栏标记「需要注意」时自动切过去批准再切回。用户经主窗口/菜单栏浮窗「开始/暂停」自控。
 2. **命令文件中继**（v1.3+）：Gemini 沙箱执行不了的操作（git push、钥匙串、超 10 万文件目录等），
    写入 `~/gemini-bridge/inbox/*.request.json`，本 App 以用户完整权限执行并把结果写回 outbox。
-   用户明确指定**无黑名单、说什么执行什么**，审计靠 `~/gemini-bridge/done/` 归档 + app.log。
+   旧版用`~/gemini-bridge/done/`与日志记录执行结果。启用前请核对收件箱中的文件和实际授权范围。
 
 ## 关键位置
 
@@ -19,7 +21,6 @@ macOS 小工具（单文件 SwiftUI 应用），做两件事：
 - 当前构建安装到`~/Applications/GeminiApprover.app`。旧版v1.4.0的安装名为`Gemini批准助手.app`。运行日志位于`~/gemini-approver/app.log`。
 - 打包：`./build-dmg.sh`（编译→签名→dmg 一条龙，版本号在脚本里改；App 界面版本号从 bundle 动态读）
 - 中继运行目录：`~/gemini-bridge/`（inbox/outbox/done，非仓库）；协议文档 `BRIDGE.md`
-- 中继协议已嵌入 `~/code/custo/AGENTS.md` 和 `~/qishui_work/HANDOFF_LATEST.md`，新会话 Gemini 自己会读到
 - 命令行版（调试用）：`gemini_v3.swift` + `start.sh`/`stop.sh`
 
 ## 版本历史要点
@@ -74,7 +75,7 @@ macOS 小工具（单文件 SwiftUI 应用），做两件事：
 ## Gemini 侧背景知识
 
 - **10 万文件限制**：Gemini 备份系统（APFS 克隆）对超 100,000 文件的文件夹备份失败并中断任务
-  （二进制内字符串实证）。custo=139 万文件超 14 倍。规避：设置里关「备份失败时发出提醒」+
+  （当时的测试目录约有139万个文件）。当时在设置里关「备份失败时发出提醒」+
   开「使用按需文件备份」；或走中继（完全不触发备份）；或归档冷数据减文件数。
 - 中继实战已验证（2026-12-09）：Gemini 自己用 `http.postBuffer` 参数 push + gh release list，
   原子写入/cwd/timeout 全按协议，一次成功。
@@ -98,15 +99,9 @@ FlClash 代理下大二进制 push 报 HTTP 400/分帧错误。解法：
 - 未公证（分享面广需 $99 账号 notarization）；未做开机自启
 - Gemini 高负载时扫描退化 5-8s/轮，AXObserver 推送代替轮询是潜在优化
 
-## 快速上手
+## 当时的操作记录（v1.4.0）
 
-```bash
-cd ~/gemini-approver
-./build-dmg.sh && open ~/Applications/GeminiApprover.app   # 改代码后打包安装启动
-git -c http.postBuffer=2147483648 -c http.version=HTTP/1.1 push origin main
-# 发布时使用 GeminiApprover-<版本号>.dmg
-# 中继测试：写 ~/gemini-bridge/inbox/x.request.json（先 .tmp 再 mv），1.5s 内出 outbox 结果
-```
+旧版使用本机安装路径手工测试。现在请按[快速上手](docs/zh-CN/quick-start.md)操作。需要验证中继时，可以运行[临时目录示例](examples/README.md)。
 
 ## 2026-12-10 v1.5.0 UI 自动化体系(axtool)
 
@@ -120,10 +115,5 @@ git -c http.postBuffer=2147483648 -c http.version=HTTP/1.1 push origin main
 - **权限两件套已一次性授予**:完全磁盘访问(TCC 目录全通,实测 Documents 可读了)+
   屏幕录制(screencapture 已能出真实截图)。注意:未授权时 `ls ~/Documents` 这类命令会
   **静默挂住等系统弹窗**,中继表现为超时——排查权限问题先看这个特征。
-- **协议文档四处同步**:应用内复制文本(bridgeProtocolText)= BRIDGE.md(脚本提取同步)=
-  custo AGENTS.md + qishui HANDOFF_LATEST.md(第 5/6/7 条新增段)。BRIDGE.md 现在是从
-  swift 源码提取生成的,改协议只改 bridgeProtocolText() 一处。
-- 项目文档嵌入段标题是 `## 终端命令文件中继(本机已部署,沙箱受限操作必走此路)`,更新时认这个锚。
-- 待办/边界:sudo 仍不行(无密码通道,除非配 NOPASSWD);keychain 逐项授权弹窗、
-  生物识别/Apple ID 操作无法自动;axtool 不分发在 dmg 里(在仓库 bin/,别的机器需自行构建)。
-- 一夜实战:Gemini 已通过中继跑了 80+ 命令(custoplan-001~054、ncm-001~022、approver-002),零故障。
+- v1.5.0时期，协议保存在Swift源码里，当时的DMG也没有附带此工具。上游在本机完成了80多次中继调用，涉及钥匙串、身份验证等交互仍要由用户本人处理。
+- 1.7.0候选版已经把工具打包进App，构建时直接复制[中文协议](BRIDGE.md)和[英文协议](BRIDGE.en.md)。实际授权范围见[隐私说明](docs/zh-CN/privacy.md)。
